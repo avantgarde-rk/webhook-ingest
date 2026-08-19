@@ -159,3 +159,133 @@ func TestConcurrentDuplicateDeliveryIsProcessedOnce(t *testing.T) {
 		)
 	}
 }
+
+func TestFailedIngestionRollsBackAndCanBeRetried(t *testing.T) {
+	srv, st := testutil.NewServer(t)
+	eventID, callID, accountID := testutil.IDs(t, st)
+	ctx := context.Background()
+
+	// Force IncrementAccountStats to fail deterministically.
+	// PostgreSQL BIGINT cannot increment beyond 9223372036854775807.
+	const maxInt64 int64 = 1<<63 - 1
+
+	_, err := st.Pool().Exec(
+		ctx,
+		`INSERT INTO account_stats (
+			account_id,
+			call_count,
+			total_duration_sec
+		) VALUES ($1, $2, 0)`,
+		accountID,
+		maxInt64,
+	)
+	if err != nil {
+		t.Fatalf("seed account_stats: %v", err)
+	}
+
+	body := eventJSON(eventID, callID, accountID)
+
+	// The stats increment should overflow, so ingestion must fail.
+	resp := post(t, srv.URL+"/webhooks/calls", body)
+	if resp.StatusCode != http.StatusInternalServerError {
+		t.Fatalf(
+			"first delivery got %d, want 500",
+			resp.StatusCode,
+		)
+	}
+
+	// A failed ingestion must not leave the event claimed.
+	var eventCount int
+	row := st.Pool().QueryRow(
+		ctx,
+		`SELECT count(*) FROM events WHERE event_id = $1`,
+		eventID,
+	)
+	if err := row.Scan(&eventCount); err != nil {
+		t.Fatalf("count events after failure: %v", err)
+	}
+
+	if eventCount != 0 {
+		t.Fatalf(
+			"failed ingestion left %d event rows, want 0",
+			eventCount,
+		)
+	}
+
+	// Nor should it leave the call partially persisted.
+	var callCount int
+	row = st.Pool().QueryRow(
+		ctx,
+		`SELECT count(*) FROM calls WHERE call_id = $1`,
+		callID,
+	)
+	if err := row.Scan(&callCount); err != nil {
+		t.Fatalf("count calls after failure: %v", err)
+	}
+
+	if callCount != 0 {
+		t.Fatalf(
+			"failed ingestion left %d call rows, want 0",
+			callCount,
+		)
+	}
+
+	// Remove the artificial overflow condition so the provider's retry
+	// can succeed.
+	_, err = st.Pool().Exec(
+		ctx,
+		`UPDATE account_stats
+		 SET call_count = 0,
+		     total_duration_sec = 0
+		 WHERE account_id = $1`,
+		accountID,
+	)
+	if err != nil {
+		t.Fatalf("reset account_stats: %v", err)
+	}
+
+	// Same event_id: provider retry should now be processed successfully.
+	resp = post(t, srv.URL+"/webhooks/calls", body)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf(
+			"retry got %d, want 200",
+			resp.StatusCode,
+		)
+	}
+
+	var storedEvents int
+	row = st.Pool().QueryRow(
+		ctx,
+		`SELECT count(*) FROM events WHERE event_id = $1`,
+		eventID,
+	)
+	if err := row.Scan(&storedEvents); err != nil {
+		t.Fatalf("count events after retry: %v", err)
+	}
+
+	if storedEvents != 1 {
+		t.Fatalf(
+			"after retry stored %d event rows, want 1",
+			storedEvents,
+		)
+	}
+
+	stats, err := st.AccountStats(ctx, accountID)
+	if err != nil {
+		t.Fatalf("AccountStats after retry: %v", err)
+	}
+
+	if stats.CallCount != 1 {
+		t.Fatalf(
+			"after retry call_count = %d, want 1",
+			stats.CallCount,
+		)
+	}
+
+	if stats.TotalDurationSec != 143 {
+		t.Fatalf(
+			"after retry total_duration_sec = %d, want 143",
+			stats.TotalDurationSec,
+		)
+	}
+}
