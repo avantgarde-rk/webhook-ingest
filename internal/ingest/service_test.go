@@ -7,7 +7,9 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
+	"github.com/convin/webhook-ingest/internal/ingest"
 	"github.com/convin/webhook-ingest/internal/testutil"
 )
 
@@ -287,5 +289,49 @@ func TestFailedIngestionRollsBackAndCanBeRetried(t *testing.T) {
 			"after retry total_duration_sec = %d, want 143",
 			stats.TotalDurationSec,
 		)
+	}
+}
+
+func TestRecordingProcessingOutlivesRequestContext(t *testing.T) {
+	svc, st := testutil.NewService(t)
+	eventID, callID, accountID := testutil.IDs(t, st)
+
+	ctx, cancel := context.WithCancel(context.Background())
+
+	evt := ingest.Event{
+		EventID:      eventID,
+		CallID:       callID,
+		AccountID:    accountID,
+		Status:       "completed",
+		DurationSec:  10,
+		RecordingURL: "https://recordings.example.com/test.wav",
+		OccurredAt:   time.Date(2026, 8, 13, 9, 12, 0, 0, time.UTC),
+	}
+
+	if err := svc.Ingest(ctx, evt); err != nil {
+		t.Fatalf("Ingest: %v", err)
+	}
+
+	// Simulate HTTP request completion.
+	cancel()
+
+	// recordingWork is 50ms, so wait long enough for the goroutine.
+	time.Sleep(100 * time.Millisecond)
+
+	var processed bool
+	row := st.Pool().QueryRow(
+		context.Background(),
+		`SELECT recording_processed
+		 FROM calls
+		 WHERE call_id = $1`,
+		callID,
+	)
+
+	if err := row.Scan(&processed); err != nil {
+		t.Fatalf("scan recording_processed: %v", err)
+	}
+
+	if !processed {
+		t.Fatal("recording was not processed after request context was cancelled")
 	}
 }
