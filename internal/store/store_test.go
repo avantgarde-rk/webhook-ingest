@@ -533,3 +533,34 @@ func TestFreshProcessingRecordingJobIsNotReclaimed(t *testing.T) {
 		)
 	}
 }
+
+func TestAllAccountStatsLoadsDurableTotals(t *testing.T) {
+	s := testutil.NewStore(t)
+	_, _, accountID := testutil.IDs(t, s)
+	ctx := context.Background()
+
+	if err := s.IncrementAccountStats(ctx, accountID, 30); err != nil {
+		t.Fatalf("first increment: %v", err)
+	}
+
+	if err := s.IncrementAccountStats(ctx, accountID, 12); err != nil {
+		t.Fatalf("second increment: %v", err)
+	}
+
+	all, err := s.AllAccountStats(ctx)
+	if err != nil {
+		t.Fatalf("AllAccountStats: %v", err)
+	}
+
+	got, ok := all[accountID]
+	if !ok {
+		t.Fatalf("account %q missing from loaded stats", accountID)
+	}
+
+	if got.CallCount != 2 || got.TotalDurationSec != 42 {
+		t.Fatalf(
+			"got %+v, want CallCount=2 TotalDurationSec=42",
+			got,
+		)
+	}
+}

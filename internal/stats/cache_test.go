@@ -86,3 +86,25 @@ func TestCacheRecordConcurrentUpdatesAreNotLost(t *testing.T) {
 		)
 	}
 }
+
+func TestCacheSetRestoresAccountTotals(t *testing.T) {
+	c := stats.NewCache()
+
+	c.Set("acc_1", stats.AccountStats{
+		CallCount:        7,
+		TotalDurationSec: 420,
+	})
+
+	got := c.Get("acc_1")
+
+	if got.CallCount != 7 {
+		t.Fatalf("CallCount = %d, want 7", got.CallCount)
+	}
+
+	if got.TotalDurationSec != 420 {
+		t.Fatalf(
+			"TotalDurationSec = %d, want 420",
+			got.TotalDurationSec,
+		)
+	}
+}

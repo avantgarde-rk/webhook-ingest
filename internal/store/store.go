@@ -398,3 +398,44 @@ func (s *Store) AccountStats(ctx context.Context, accountID string) (Stats, erro
 	}
 	return st, nil
 }
+
+// AllAccountStats returns the durable aggregates used to rebuild
+// the in-memory stats cache after process startup.
+func (s *Store) AllAccountStats(
+	ctx context.Context,
+) (map[string]Stats, error) {
+	rows, err := s.pool.Query(
+		ctx,
+		`SELECT account_id, call_count, total_duration_sec
+		 FROM account_stats`,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	result := make(map[string]Stats)
+
+	for rows.Next() {
+		var (
+			accountID string
+			st        Stats
+		)
+
+		if err := rows.Scan(
+			&accountID,
+			&st.CallCount,
+			&st.TotalDurationSec,
+		); err != nil {
+			return nil, err
+		}
+
+		result[accountID] = st
+	}
+
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+
+	return result, nil
+}

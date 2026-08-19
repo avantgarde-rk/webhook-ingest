@@ -3,6 +3,7 @@
 // The durable copy of these numbers lives in Postgres; this cache exists so
 // the stats endpoint does not hit the database on every read.
 package stats
+
 import "sync"
 
 // AccountStats is a point-in-time view of one account's totals.
@@ -47,4 +48,13 @@ func (c *Cache) Record(accountID string, durationSec int) {
 
 	s.CallCount++
 	s.TotalDurationSec += int64(durationSec)
+}
+
+// Set replaces the cached totals for an account.
+func (c *Cache) Set(accountID string, st AccountStats) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	copy := st
+	c.m[accountID] = &copy
 }
