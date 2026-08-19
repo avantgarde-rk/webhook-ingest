@@ -113,27 +113,41 @@ func (s *Service) recordingWorker() {
 			return
 
 		case <-ticker.C:
-			if err := s.processNextRecordingJob(); err != nil {
-				s.log.Error(
-					"recording worker error",
-					"err", err,
-				)
+			for {
+				processed, err := s.processNextRecordingJob()
+				if err != nil {
+					s.log.Error(
+						"recording worker error",
+						"err", err,
+					)
+					break
+				}
+
+				if !processed {
+					break
+				}
+
+				select {
+				case <-s.ctx.Done():
+					return
+				default:
+				}
 			}
 		}
 	}
 }
 
-func (s *Service) processNextRecordingJob() error {
+func (s *Service) processNextRecordingJob() (bool, error) {
 	job, err := s.store.ClaimRecordingJob(
 		s.ctx,
 		recordingLease,
 	)
 	if err != nil {
-		return err
+		return false, err
 	}
 
 	if job == nil {
-		return nil
+		return false, nil
 	}
 
 	if err := s.processRecordingJob(job); err != nil {
@@ -146,7 +160,7 @@ func (s *Service) processNextRecordingJob() error {
 			retryDelay,
 		)
 		if retryErr != nil {
-			return retryErr
+			return true, retryErr
 		}
 
 		s.log.Error(
@@ -158,7 +172,7 @@ func (s *Service) processNextRecordingJob() error {
 			"err", err,
 		)
 
-		return nil
+		return true, nil
 	}
 
 	if err := s.store.CompleteRecordingJob(
@@ -166,7 +180,7 @@ func (s *Service) processNextRecordingJob() error {
 		job.ID,
 		job.CallID,
 	); err != nil {
-		return err
+		return true, err
 	}
 
 	s.log.Info(
@@ -176,7 +190,7 @@ func (s *Service) processNextRecordingJob() error {
 		"attempt", job.AttemptCount,
 	)
 
-	return nil
+	return true, nil
 }
 
 // processRecording downloads and transcodes the call recording, then marks
