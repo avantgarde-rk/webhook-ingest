@@ -31,7 +31,12 @@ func IDs(t *testing.T, s *store.Store) (eventID, callID, accountID string) {
 
 	clean := func() {
 		ctx := context.Background()
-		for _, table := range []string{"events", "calls", "account_stats"} {
+		for _, table := range []string{
+			"recording_jobs",
+			"events",
+			"calls",
+			"account_stats",
+		} {
 			if _, err := s.Pool().Exec(ctx,
 				"DELETE FROM "+table+" WHERE account_id = $1", accountID); err != nil {
 				t.Fatalf("clean %s: %v", table, err)
