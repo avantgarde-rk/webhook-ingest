@@ -2,6 +2,7 @@ package store_test
 
 import (
 	"context"
+	"sync"
 	"testing"
 
 	"github.com/convin/webhook-ingest/internal/store"
@@ -220,5 +221,185 @@ func TestProcessEventWithoutRecordingDoesNotCreateJob(t *testing.T) {
 			"found %d recording jobs, want 0",
 			count,
 		)
+	}
+}
+
+func TestClaimAndCompleteRecordingJob(t *testing.T) {
+	s := testutil.NewStore(t)
+	eventID, callID, accountID := testutil.IDs(t, s)
+	ctx := context.Background()
+
+	evt := store.Event{
+		EventID:      eventID,
+		CallID:       callID,
+		AccountID:    accountID,
+		Status:       "completed",
+		DurationSec:  30,
+		RecordingURL: "https://recordings.example.com/test.wav",
+		Payload:      []byte(`{}`),
+	}
+
+	inserted, err := s.ProcessEvent(ctx, evt)
+	if err != nil {
+		t.Fatalf("ProcessEvent: %v", err)
+	}
+	if !inserted {
+		t.Fatal("expected event to be inserted")
+	}
+
+	job, err := s.ClaimRecordingJob(ctx)
+	if err != nil {
+		t.Fatalf("ClaimRecordingJob: %v", err)
+	}
+	if job == nil {
+		t.Fatal("expected recording job")
+	}
+
+	if job.CallID != callID {
+		t.Fatalf("call_id = %q, want %q", job.CallID, callID)
+	}
+
+	if job.Status != "processing" {
+		t.Fatalf("status = %q, want processing", job.Status)
+	}
+
+	if job.AttemptCount != 1 {
+		t.Fatalf(
+			"attempt_count = %d, want 1",
+			job.AttemptCount,
+		)
+	}
+
+	if err := s.CompleteRecordingJob(
+		ctx,
+		job.ID,
+		job.CallID,
+	); err != nil {
+		t.Fatalf("CompleteRecordingJob: %v", err)
+	}
+
+	var (
+		jobStatus string
+		processed bool
+	)
+
+	err = s.Pool().QueryRow(
+		ctx,
+		`SELECT r.status, c.recording_processed
+		 FROM recording_jobs r
+		 JOIN calls c ON c.call_id = r.call_id
+		 WHERE r.id = $1`,
+		job.ID,
+	).Scan(&jobStatus, &processed)
+	if err != nil {
+		t.Fatalf("verify completion: %v", err)
+	}
+
+	if jobStatus != "completed" {
+		t.Fatalf(
+			"job status = %q, want completed",
+			jobStatus,
+		)
+	}
+
+	if !processed {
+		t.Fatal("expected recording_processed=true")
+	}
+}
+
+func TestClaimRecordingJobReturnsNilWhenQueueEmpty(t *testing.T) {
+	s := testutil.NewStore(t)
+	ctx := context.Background()
+
+	job, err := s.ClaimRecordingJob(ctx)
+	if err != nil {
+		t.Fatalf("ClaimRecordingJob: %v", err)
+	}
+
+	if job != nil {
+		t.Fatalf("expected nil job, got %+v", job)
+	}
+}
+
+func TestConcurrentWorkersDoNotClaimSameRecordingJob(t *testing.T) {
+	s := testutil.NewStore(t)
+	eventID, callID, accountID := testutil.IDs(t, s)
+	ctx := context.Background()
+
+	evt := store.Event{
+		EventID:      eventID,
+		CallID:       callID,
+		AccountID:    accountID,
+		Status:       "completed",
+		DurationSec:  30,
+		RecordingURL: "https://recordings.example.com/test.wav",
+		Payload:      []byte(`{}`),
+	}
+
+	inserted, err := s.ProcessEvent(ctx, evt)
+	if err != nil {
+		t.Fatalf("ProcessEvent: %v", err)
+	}
+	if !inserted {
+		t.Fatal("expected event to be inserted")
+	}
+
+	const workers = 10
+
+	start := make(chan struct{})
+	results := make(chan *store.RecordingJob, workers)
+	errs := make(chan error, workers)
+
+	var wg sync.WaitGroup
+
+	for i := 0; i < workers; i++ {
+		wg.Add(1)
+
+		go func() {
+			defer wg.Done()
+
+			<-start
+
+			job, err := s.ClaimRecordingJob(ctx)
+			if err != nil {
+				errs <- err
+				return
+			}
+
+			results <- job
+		}()
+	}
+
+	close(start)
+	wg.Wait()
+
+	close(results)
+	close(errs)
+
+	for err := range errs {
+		if err != nil {
+			t.Fatalf("ClaimRecordingJob: %v", err)
+		}
+	}
+
+	var claimed int
+	var claimedID int64
+
+	for job := range results {
+		if job == nil {
+			continue
+		}
+
+		claimed++
+
+		if claimedID == 0 {
+			claimedID = job.ID
+		} else if job.ID == claimedID {
+			t.Fatalf("same recording job %d was claimed more than once", job.ID)
+		}
+	}
+
+	if claimed != 1 {
+		t.Fatalf("claimed %d jobs, want exactly 1", claimed)
 	}
 }

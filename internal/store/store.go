@@ -28,6 +28,18 @@ type Stats struct {
 	TotalDurationSec int64
 }
 
+// RecordingJob is durable asynchronous work for processing a call recording.
+type RecordingJob struct {
+	ID            int64
+	CallID        string
+	AccountID     string
+	RecordingURL  string
+	Status        string
+	AttemptCount  int
+	NextAttemptAt time.Time
+	LastError     *string
+}
+
 // Store is a Postgres-backed repository.
 type Store struct {
 	pool *pgxpool.Pool
@@ -182,6 +194,152 @@ func (s *Store) ProcessEvent(ctx context.Context, e Event) (bool, error) {
 		return false, err
 	}
 	return true, nil
+}
+
+// ClaimRecordingJob atomically claims one pending recording job that is ready
+// for processing. Concurrent workers skip jobs already locked by another worker.
+func (s *Store) ClaimRecordingJob(
+	ctx context.Context,
+) (*RecordingJob, error) {
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer func() {
+		_ = tx.Rollback(ctx)
+	}()
+
+	var job RecordingJob
+
+	err = tx.QueryRow(
+		ctx,
+		`SELECT
+			id,
+			call_id,
+			account_id,
+			recording_url,
+			status,
+			attempt_count,
+			next_attempt_at,
+			last_error
+		 FROM recording_jobs
+		 WHERE status = 'pending'
+		   AND next_attempt_at <= now()
+		 ORDER BY created_at
+		 FOR UPDATE SKIP LOCKED
+		 LIMIT 1`,
+	).Scan(
+		&job.ID,
+		&job.CallID,
+		&job.AccountID,
+		&job.RecordingURL,
+		&job.Status,
+		&job.AttemptCount,
+		&job.NextAttemptAt,
+		&job.LastError,
+	)
+
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, nil
+	}
+
+	if err != nil {
+		return nil, err
+	}
+
+	_, err = tx.Exec(
+		ctx,
+		`UPDATE recording_jobs
+		 SET status = 'processing',
+		     attempt_count = attempt_count + 1,
+		     updated_at = now()
+		 WHERE id = $1`,
+		job.ID,
+	)
+	if err != nil {
+		return nil, err
+	}
+
+	if err := tx.Commit(ctx); err != nil {
+		return nil, err
+	}
+
+	job.Status = "processing"
+	job.AttemptCount++
+
+	return &job, nil
+}
+
+// CompleteRecordingJob marks a recording job and its call as processed.
+func (s *Store) CompleteRecordingJob(
+	ctx context.Context,
+	jobID int64,
+	callID string,
+) error {
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer func() {
+		_ = tx.Rollback(ctx)
+	}()
+
+	tag, err := tx.Exec(
+		ctx,
+		`UPDATE recording_jobs
+		 SET status = 'completed',
+		     last_error = NULL,
+		     updated_at = now()
+		 WHERE id = $1
+		   AND status = 'processing'`,
+		jobID,
+	)
+	if err != nil {
+		return err
+	}
+
+	if tag.RowsAffected() != 1 {
+		return errors.New("recording job is not processing")
+	}
+
+	_, err = tx.Exec(
+		ctx,
+		`UPDATE calls
+		 SET recording_processed = TRUE,
+		     updated_at = now()
+		 WHERE call_id = $1`,
+		callID,
+	)
+	if err != nil {
+		return err
+	}
+
+	return tx.Commit(ctx)
+}
+
+// RetryRecordingJob returns a failed job to the pending state so it can
+// be attempted again after the supplied delay.
+func (s *Store) RetryRecordingJob(
+	ctx context.Context,
+	jobID int64,
+	errMsg string,
+	retryAfter time.Duration,
+) error {
+	_, err := s.pool.Exec(
+		ctx,
+		`UPDATE recording_jobs
+		 SET status = 'pending',
+		     last_error = $2,
+		     next_attempt_at = now() + ($3 * interval '1 millisecond'),
+		     updated_at = now()
+		 WHERE id = $1
+		   AND status = 'processing'`,
+		jobID,
+		errMsg,
+		retryAfter.Milliseconds(),
+	)
+
+	return err
 }
 
 // UpsertCall creates or refreshes the call record for this event.
