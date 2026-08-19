@@ -6,7 +6,7 @@ import (
 	"encoding/json"
 	"log/slog"
 	"time"
-
+	"sync"
 	"github.com/redis/go-redis/v9"
 
 	"github.com/convin/webhook-ingest/internal/stats"
@@ -22,11 +22,28 @@ type Service struct {
 	cache *stats.Cache
 	rdb   *redis.Client
 	log   *slog.Logger
+	ctx    context.Context
+	cancel context.CancelFunc
+	wg     sync.WaitGroup
 }
 
 // New builds a Service.
-func New(s *store.Store, c *stats.Cache, rdb *redis.Client, log *slog.Logger) *Service {
-	return &Service{store: s, cache: c, rdb: rdb, log: log}
+func New(
+	s *store.Store,
+	c *stats.Cache,
+	rdb *redis.Client,
+	log *slog.Logger,
+) *Service {
+	ctx, cancel := context.WithCancel(context.Background())
+
+	return &Service{
+		store:  s,
+		cache:  c,
+		rdb:    rdb,
+		log:    log,
+		ctx:    ctx,
+		cancel: cancel,
+	}
 }
 
 // Stats returns the cached totals for an account.
@@ -70,9 +87,19 @@ func (s *Service) Ingest(ctx context.Context, evt Event) error {
 
 	// Recordings are slow to fetch, so that part does not block the provider.
 	if rec.RecordingURL != "" {
+		s.wg.Add(1)
+
 		go func() {
-			if err := s.processRecording(ctx, rec); err != nil {
-				// TODO: handle
+			defer s.wg.Done()
+
+			if err := s.processRecording(s.ctx, rec); err != nil {
+				s.log.Error(
+					"recording processing failed",
+					"event_id", rec.EventID,
+					"call_id", rec.CallID,
+					"account_id", rec.AccountID,
+					"err", err,
+				)
 			}
 		}()
 	}
@@ -85,4 +112,23 @@ func (s *Service) Ingest(ctx context.Context, evt Event) error {
 func (s *Service) processRecording(ctx context.Context, rec store.Event) error {
 	time.Sleep(recordingWork)
 	return s.store.MarkRecordingProcessed(ctx, rec.CallID)
+}
+
+func (s *Service) Shutdown(ctx context.Context) error {
+	done := make(chan struct{})
+
+	go func() {
+		s.wg.Wait()
+		close(done)
+	}()
+
+	select {
+	case <-done:
+		s.cancel()
+		return nil
+
+	case <-ctx.Done():
+		s.cancel()
+		return ctx.Err()
+	}
 }
