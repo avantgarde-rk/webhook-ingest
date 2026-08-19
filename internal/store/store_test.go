@@ -98,3 +98,83 @@ func TestUpsertCallThenMarkRecordingProcessed(t *testing.T) {
 		t.Fatal("expected recording_processed to be true")
 	}
 }
+
+func TestProcessEventCreatesRecordingJobAtomically(t *testing.T) {
+	s := testutil.NewStore(t)
+	eventID, callID, accountID := testutil.IDs(t, s)
+	ctx := context.Background()
+
+	evt := store.Event{
+		EventID:      eventID,
+		CallID:       callID,
+		AccountID:    accountID,
+		Status:       "completed",
+		DurationSec:  143,
+		RecordingURL: "https://recordings.example.com/test.wav",
+		Payload:      []byte(`{}`),
+	}
+
+	inserted, err := s.ProcessEvent(ctx, evt)
+	if err != nil {
+		t.Fatalf("ProcessEvent: %v", err)
+	}
+
+	if !inserted {
+		t.Fatal("expected event to be inserted")
+	}
+
+	var (
+		gotCallID       string
+		gotAccountID    string
+		gotRecordingURL string
+		gotStatus       string
+		attemptCount    int
+	)
+
+	row := s.Pool().QueryRow(
+		ctx,
+		`SELECT
+			call_id,
+			account_id,
+			recording_url,
+			status,
+			attempt_count
+		 FROM recording_jobs
+		 WHERE call_id = $1`,
+		callID,
+	)
+
+	if err := row.Scan(
+		&gotCallID,
+		&gotAccountID,
+		&gotRecordingURL,
+		&gotStatus,
+		&attemptCount,
+	); err != nil {
+		t.Fatalf("expected recording job for call %s: %v", callID, err)
+	}
+
+	if gotCallID != callID {
+		t.Fatalf("call_id = %q, want %q", gotCallID, callID)
+	}
+
+	if gotAccountID != accountID {
+		t.Fatalf("account_id = %q, want %q", gotAccountID, accountID)
+	}
+
+	if gotRecordingURL != evt.RecordingURL {
+		t.Fatalf(
+			"recording_url = %q, want %q",
+			gotRecordingURL,
+			evt.RecordingURL,
+		)
+	}
+
+	if gotStatus != "pending" {
+		t.Fatalf("status = %q, want pending", gotStatus)
+	}
+
+	if attemptCount != 0 {
+		t.Fatalf("attempt_count = %d, want 0", attemptCount)
+	}
+}
