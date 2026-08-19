@@ -312,26 +312,88 @@ func TestRecordingProcessingOutlivesRequestContext(t *testing.T) {
 		t.Fatalf("Ingest: %v", err)
 	}
 
-	// Simulate HTTP request completion.
 	cancel()
 
-	// recordingWork is 50ms, so wait long enough for the goroutine.
-	time.Sleep(100 * time.Millisecond)
+	deadline := time.Now().Add(2 * time.Second)
 
-	var processed bool
-	row := st.Pool().QueryRow(
-		context.Background(),
-		`SELECT recording_processed
-		 FROM calls
-		 WHERE call_id = $1`,
-		callID,
-	)
+	for {
+		var processed bool
 
-	if err := row.Scan(&processed); err != nil {
-		t.Fatalf("scan recording_processed: %v", err)
+		row := st.Pool().QueryRow(
+			context.Background(),
+			`SELECT recording_processed
+			FROM calls
+			WHERE call_id = $1`,
+			callID,
+		)
+
+		if err := row.Scan(&processed); err != nil {
+			t.Fatalf("scan recording_processed: %v", err)
+		}
+
+		if processed {
+			break
+		}
+
+		if time.Now().After(deadline) {
+			t.Fatal("recording was not processed after request context was cancelled")
+		}
+
+		time.Sleep(20 * time.Millisecond)
+	}
+}
+
+func TestRecordingWorkerCompletesDurableJob(t *testing.T) {
+	svc, st := testutil.NewService(t)
+	eventID, callID, accountID := testutil.IDs(t, st)
+
+	evt := ingest.Event{
+		EventID:      eventID,
+		CallID:       callID,
+		AccountID:    accountID,
+		Status:       "completed",
+		DurationSec:  10,
+		RecordingURL: "https://recordings.example.com/test.wav",
+		OccurredAt:   time.Date(2026, 8, 13, 9, 12, 0, 0, time.UTC),
 	}
 
-	if !processed {
-		t.Fatal("recording was not processed after request context was cancelled")
+	if err := svc.Ingest(context.Background(), evt); err != nil {
+		t.Fatalf("Ingest: %v", err)
+	}
+
+	deadline := time.Now().Add(2 * time.Second)
+
+	for {
+		var (
+			jobStatus string
+			processed bool
+		)
+
+		err := st.Pool().QueryRow(
+			context.Background(),
+			`SELECT r.status, c.recording_processed
+			 FROM recording_jobs r
+			 JOIN calls c ON c.call_id = r.call_id
+			 WHERE r.call_id = $1`,
+			callID,
+		).Scan(&jobStatus, &processed)
+
+		if err != nil {
+			t.Fatalf("query recording state: %v", err)
+		}
+
+		if jobStatus == "completed" && processed {
+			break
+		}
+
+		if time.Now().After(deadline) {
+			t.Fatalf(
+				"recording did not complete: job_status=%q processed=%v",
+				jobStatus,
+				processed,
+			)
+		}
+
+		time.Sleep(20 * time.Millisecond)
 	}
 }

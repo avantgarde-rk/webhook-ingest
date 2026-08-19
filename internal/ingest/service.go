@@ -4,24 +4,28 @@ package ingest
 import (
 	"context"
 	"encoding/json"
-	"log/slog"
-	"time"
-	"sync"
 	"github.com/redis/go-redis/v9"
+	"log/slog"
+	"sync"
+	"time"
 
 	"github.com/convin/webhook-ingest/internal/stats"
 	"github.com/convin/webhook-ingest/internal/store"
 )
 
 // recordingWork stands in for downloading and transcoding a recording.
-const recordingWork = 50 * time.Millisecond
+const (
+	recordingWork      = 50 * time.Millisecond
+	recordingPoll      = 100 * time.Millisecond
+	recordingRetryBase = 250 * time.Millisecond
+)
 
 // Service ingests webhook deliveries.
 type Service struct {
-	store *store.Store
-	cache *stats.Cache
-	rdb   *redis.Client
-	log   *slog.Logger
+	store  *store.Store
+	cache  *stats.Cache
+	rdb    *redis.Client
+	log    *slog.Logger
 	ctx    context.Context
 	cancel context.CancelFunc
 	wg     sync.WaitGroup
@@ -36,7 +40,7 @@ func New(
 ) *Service {
 	ctx, cancel := context.WithCancel(context.Background())
 
-	return &Service{
+	svc := &Service{
 		store:  s,
 		cache:  c,
 		rdb:    rdb,
@@ -44,6 +48,11 @@ func New(
 		ctx:    ctx,
 		cancel: cancel,
 	}
+
+	svc.wg.Add(1)
+	go svc.recordingWorker()
+
+	return svc
 }
 
 // Stats returns the cached totals for an account.
@@ -86,35 +95,102 @@ func (s *Service) Ingest(ctx context.Context, evt Event) error {
 	s.cache.Record(rec.AccountID, rec.DurationSec)
 
 	// Recordings are slow to fetch, so that part does not block the provider.
-	if rec.RecordingURL != "" {
-		s.wg.Add(1)
+	s.cache.Record(rec.AccountID, rec.DurationSec)
 
-		go func() {
-			defer s.wg.Done()
+	return nil
+}
 
-			if err := s.processRecording(s.ctx, rec); err != nil {
+func (s *Service) recordingWorker() {
+	defer s.wg.Done()
+
+	ticker := time.NewTicker(recordingPoll)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-s.ctx.Done():
+			return
+
+		case <-ticker.C:
+			if err := s.processNextRecordingJob(); err != nil {
 				s.log.Error(
-					"recording processing failed",
-					"event_id", rec.EventID,
-					"call_id", rec.CallID,
-					"account_id", rec.AccountID,
+					"recording worker error",
 					"err", err,
 				)
 			}
-		}()
+		}
 	}
+}
+
+func (s *Service) processNextRecordingJob() error {
+	job, err := s.store.ClaimRecordingJob(s.ctx)
+	if err != nil {
+		return err
+	}
+
+	if job == nil {
+		return nil
+	}
+
+	if err := s.processRecordingJob(job); err != nil {
+		retryDelay := recordingRetryBase * time.Duration(job.AttemptCount)
+
+		retryErr := s.store.RetryRecordingJob(
+			s.ctx,
+			job.ID,
+			err.Error(),
+			retryDelay,
+		)
+		if retryErr != nil {
+			return retryErr
+		}
+
+		s.log.Error(
+			"recording processing failed; scheduled retry",
+			"job_id", job.ID,
+			"call_id", job.CallID,
+			"attempt", job.AttemptCount,
+			"retry_after", retryDelay,
+			"err", err,
+		)
+
+		return nil
+	}
+
+	if err := s.store.CompleteRecordingJob(
+		s.ctx,
+		job.ID,
+		job.CallID,
+	); err != nil {
+		return err
+	}
+
+	s.log.Info(
+		"recording processed",
+		"job_id", job.ID,
+		"call_id", job.CallID,
+		"attempt", job.AttemptCount,
+	)
 
 	return nil
 }
 
 // processRecording downloads and transcodes the call recording, then marks
 // the call as done.
-func (s *Service) processRecording(ctx context.Context, rec store.Event) error {
-	time.Sleep(recordingWork)
-	return s.store.MarkRecordingProcessed(ctx, rec.CallID)
-}
+func (s *Service) processRecordingJob(
+	job *store.RecordingJob,
+) error {
+	select {
+	case <-s.ctx.Done():
+		return s.ctx.Err()
 
+	case <-time.After(recordingWork):
+		return nil
+	}
+}
 func (s *Service) Shutdown(ctx context.Context) error {
+	s.cancel()
+
 	done := make(chan struct{})
 
 	go func() {
@@ -124,11 +200,9 @@ func (s *Service) Shutdown(ctx context.Context) error {
 
 	select {
 	case <-done:
-		s.cancel()
 		return nil
 
 	case <-ctx.Done():
-		s.cancel()
 		return ctx.Err()
 	}
 }
