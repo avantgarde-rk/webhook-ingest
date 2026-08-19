@@ -159,10 +159,28 @@ func (s *Store) ProcessEvent(ctx context.Context, e Event) (bool, error) {
 		return false, err
 	}
 
+	if e.RecordingURL != "" {
+		_, err = tx.Exec(
+			ctx,
+			`INSERT INTO recording_jobs (
+				call_id,
+				account_id,
+				recording_url
+			)
+			VALUES ($1, $2, $3)
+			ON CONFLICT (call_id) DO NOTHING`,
+			e.CallID,
+			e.AccountID,
+			e.RecordingURL,
+		)
+		if err != nil {
+			return false, err
+		}
+	}
+
 	if err := tx.Commit(ctx); err != nil {
 		return false, err
 	}
-
 	return true, nil
 }
 

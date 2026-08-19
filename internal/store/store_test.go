@@ -178,3 +178,47 @@ func TestProcessEventCreatesRecordingJobAtomically(t *testing.T) {
 		t.Fatalf("attempt_count = %d, want 0", attemptCount)
 	}
 }
+
+func TestProcessEventWithoutRecordingDoesNotCreateJob(t *testing.T) {
+	s := testutil.NewStore(t)
+	eventID, callID, accountID := testutil.IDs(t, s)
+	ctx := context.Background()
+
+	evt := store.Event{
+		EventID:     eventID,
+		CallID:      callID,
+		AccountID:   accountID,
+		Status:      "completed",
+		DurationSec: 30,
+		Payload:     []byte(`{}`),
+	}
+
+	inserted, err := s.ProcessEvent(ctx, evt)
+	if err != nil {
+		t.Fatalf("ProcessEvent: %v", err)
+	}
+
+	if !inserted {
+		t.Fatal("expected event to be inserted")
+	}
+
+	var count int
+	row := s.Pool().QueryRow(
+		ctx,
+		`SELECT count(*)
+		 FROM recording_jobs
+		 WHERE call_id = $1`,
+		callID,
+	)
+
+	if err := row.Scan(&count); err != nil {
+		t.Fatalf("count recording jobs: %v", err)
+	}
+
+	if count != 0 {
+		t.Fatalf(
+			"found %d recording jobs, want 0",
+			count,
+		)
+	}
+}
