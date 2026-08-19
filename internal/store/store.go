@@ -200,6 +200,7 @@ func (s *Store) ProcessEvent(ctx context.Context, e Event) (bool, error) {
 // for processing. Concurrent workers skip jobs already locked by another worker.
 func (s *Store) ClaimRecordingJob(
 	ctx context.Context,
+	staleAfter time.Duration,
 ) (*RecordingJob, error) {
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
@@ -223,11 +224,18 @@ func (s *Store) ClaimRecordingJob(
 			next_attempt_at,
 			last_error
 		 FROM recording_jobs
-		 WHERE status = 'pending'
-		   AND next_attempt_at <= now()
+		 WHERE (
+					status = 'pending'
+					AND next_attempt_at <= now()
+				)
+			OR (
+					status = 'processing'
+					AND updated_at <= now() - ($1 * interval '1 millisecond')
+				)
 		 ORDER BY created_at
 		 FOR UPDATE SKIP LOCKED
 		 LIMIT 1`,
+		staleAfter.Milliseconds(),
 	).Scan(
 		&job.ID,
 		&job.CallID,

@@ -4,6 +4,7 @@ import (
 	"context"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/convin/webhook-ingest/internal/store"
 	"github.com/convin/webhook-ingest/internal/testutil"
@@ -247,7 +248,7 @@ func TestClaimAndCompleteRecordingJob(t *testing.T) {
 		t.Fatal("expected event to be inserted")
 	}
 
-	job, err := s.ClaimRecordingJob(ctx)
+	job, err := s.ClaimRecordingJob(ctx, 30*time.Second)
 	if err != nil {
 		t.Fatalf("ClaimRecordingJob: %v", err)
 	}
@@ -311,7 +312,7 @@ func TestClaimRecordingJobReturnsNilWhenQueueEmpty(t *testing.T) {
 	s := testutil.NewStore(t)
 	ctx := context.Background()
 
-	job, err := s.ClaimRecordingJob(ctx)
+	job, err := s.ClaimRecordingJob(ctx, 30*time.Second)
 	if err != nil {
 		t.Fatalf("ClaimRecordingJob: %v", err)
 	}
@@ -360,7 +361,7 @@ func TestConcurrentWorkersDoNotClaimSameRecordingJob(t *testing.T) {
 
 			<-start
 
-			job, err := s.ClaimRecordingJob(ctx)
+			job, err := s.ClaimRecordingJob(ctx, 30*time.Second)
 			if err != nil {
 				errs <- err
 				return
@@ -401,5 +402,134 @@ func TestConcurrentWorkersDoNotClaimSameRecordingJob(t *testing.T) {
 
 	if claimed != 1 {
 		t.Fatalf("claimed %d jobs, want exactly 1", claimed)
+	}
+}
+
+func TestStaleProcessingRecordingJobCanBeReclaimed(t *testing.T) {
+	s := testutil.NewStore(t)
+	eventID, callID, accountID := testutil.IDs(t, s)
+	ctx := context.Background()
+
+	evt := store.Event{
+		EventID:      eventID,
+		CallID:       callID,
+		AccountID:    accountID,
+		Status:       "completed",
+		DurationSec:  30,
+		RecordingURL: "https://recordings.example.com/test.wav",
+		Payload:      []byte(`{}`),
+	}
+
+	inserted, err := s.ProcessEvent(ctx, evt)
+	if err != nil {
+		t.Fatalf("ProcessEvent: %v", err)
+	}
+	if !inserted {
+		t.Fatal("expected event to be inserted")
+	}
+
+	// First worker claims the job.
+	first, err := s.ClaimRecordingJob(ctx, 30*time.Second)
+	if err != nil {
+		t.Fatalf("first ClaimRecordingJob: %v", err)
+	}
+	if first == nil {
+		t.Fatal("expected first worker to claim job")
+	}
+
+	if first.AttemptCount != 1 {
+		t.Fatalf(
+			"first attempt_count = %d, want 1",
+			first.AttemptCount,
+		)
+	}
+
+	// Simulate a worker/process crash by leaving the job in "processing"
+	// and making its lease timestamp old.
+	_, err = s.Pool().Exec(
+		ctx,
+		`UPDATE recording_jobs
+		 SET updated_at = now() - interval '1 minute'
+		 WHERE id = $1`,
+		first.ID,
+	)
+	if err != nil {
+		t.Fatalf("age processing job: %v", err)
+	}
+
+	// A later worker should reclaim the abandoned job.
+	second, err := s.ClaimRecordingJob(ctx, 30*time.Second)
+	if err != nil {
+		t.Fatalf("second ClaimRecordingJob: %v", err)
+	}
+	if second == nil {
+		t.Fatal("expected stale processing job to be reclaimed")
+	}
+
+	if second.ID != first.ID {
+		t.Fatalf(
+			"reclaimed job id = %d, want %d",
+			second.ID,
+			first.ID,
+		)
+	}
+
+	if second.AttemptCount != 2 {
+		t.Fatalf(
+			"reclaimed attempt_count = %d, want 2",
+			second.AttemptCount,
+		)
+	}
+
+	if second.Status != "processing" {
+		t.Fatalf(
+			"reclaimed status = %q, want processing",
+			second.Status,
+		)
+	}
+}
+
+func TestFreshProcessingRecordingJobIsNotReclaimed(t *testing.T) {
+	s := testutil.NewStore(t)
+	eventID, callID, accountID := testutil.IDs(t, s)
+	ctx := context.Background()
+
+	evt := store.Event{
+		EventID:      eventID,
+		CallID:       callID,
+		AccountID:    accountID,
+		Status:       "completed",
+		DurationSec:  30,
+		RecordingURL: "https://recordings.example.com/test.wav",
+		Payload:      []byte(`{}`),
+	}
+
+	inserted, err := s.ProcessEvent(ctx, evt)
+	if err != nil {
+		t.Fatalf("ProcessEvent: %v", err)
+	}
+	if !inserted {
+		t.Fatal("expected event to be inserted")
+	}
+
+	first, err := s.ClaimRecordingJob(ctx, 30*time.Second)
+	if err != nil {
+		t.Fatalf("first ClaimRecordingJob: %v", err)
+	}
+	if first == nil {
+		t.Fatal("expected first worker to claim job")
+	}
+
+	// The lease is still fresh, so another worker must not steal it.
+	second, err := s.ClaimRecordingJob(ctx, 30*time.Second)
+	if err != nil {
+		t.Fatalf("second ClaimRecordingJob: %v", err)
+	}
+
+	if second != nil {
+		t.Fatalf(
+			"fresh processing job was reclaimed: %+v",
+			second,
+		)
 	}
 }

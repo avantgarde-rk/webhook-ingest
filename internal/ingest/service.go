@@ -18,6 +18,7 @@ const (
 	recordingWork      = 50 * time.Millisecond
 	recordingPoll      = 100 * time.Millisecond
 	recordingRetryBase = 250 * time.Millisecond
+	recordingLease     = 30 * time.Second
 )
 
 // Service ingests webhook deliveries.
@@ -123,7 +124,10 @@ func (s *Service) recordingWorker() {
 }
 
 func (s *Service) processNextRecordingJob() error {
-	job, err := s.store.ClaimRecordingJob(s.ctx)
+	job, err := s.store.ClaimRecordingJob(
+		s.ctx,
+		recordingLease,
+	)
 	if err != nil {
 		return err
 	}
