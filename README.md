@@ -108,8 +108,3 @@ migrations/           schema
 - The infrastructure works out of the box. If you are fighting Docker for more
   than fifteen minutes, email us instead of burning your time box on it.
 
-## Submitting
-
-Push to a **public GitHub repository** and send us the link. Commit as you go —
-we read the history, and incremental commits with clear messages tell us more
-than one large final commit.
